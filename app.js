@@ -13,6 +13,8 @@ import {
   computeAuditSummary,
   computeDashboardStats,
   computeSingleAuditDeficienciesBySection,
+  computeSingleAuditItemScores,
+  computePerItemStats,
   PASS_THRESHOLD,
   formatThaiDate,
   getTodayIso,
@@ -31,6 +33,7 @@ import {
   pushAuditToGoogleSheet,
   pullAuditsFromGoogleSheet,
   exportAuditsToExcel,
+  exportPerItemExcel,
 } from './storage.js';
 import {
   generateNurseNoteId,
@@ -90,12 +93,7 @@ function createBlankDraft(keepContext = null) {
     room,
     customRoom: keepContext?.customRoom || '',
     auditor: keepContext?.auditor ?? settings.defaultAuditor ?? '',
-    selectedModules:
-      keepContext?.selectedModules
-        ? [...keepContext.selectedModules]
-        : unit === 'หน่วยผ่าตัดเล็ก'
-          ? ['MINOR_OR']
-          : ['NHSO'],
+    selectedModules: [],
     answers: {},
     hait4Note: '',
     feedback: '',
@@ -106,6 +104,7 @@ let draft = createBlankDraft();
 let activeStep = 'info';
 
 let dashFilter = { unit: 'ALL', room: 'ALL', module: 'ALL', dateFrom: '', dateTo: '' };
+let dashItemTab = 'ALL'; // 'ALL' | 'NHSO' | 'HAIT' | 'MINOR_OR' | 'NURSE_NOTE'
 let historyFilter = { unit: 'ALL', room: 'ALL', module: 'ALL', search: '' };
 
 // ============================================================
@@ -558,8 +557,8 @@ function renderStepInfo(ready) {
         <!-- Row 3: Modules (shown only after Unit & Room selected) -->
         <div class="pt-3 border-t border-slate-100">
           <label class="block text-sm font-semibold text-slate-700 mb-3">
-            เกณฑ์ที่ประเมิน <span class="text-rose-500">*</span>
-            <span class="text-slate-500 font-normal text-xs sm:text-sm ml-1">(เลือกได้มากกว่า 1 ชุด)</span>
+            เกณฑ์ที่ประเมิน
+            <span class="text-slate-500 font-normal text-xs sm:text-sm ml-1">(กดเลือกเองได้มากกว่า 1 ชุด)</span>
           </label>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
             ${selectableModules
@@ -590,6 +589,16 @@ function renderStepInfo(ready) {
               })
               .join('')}
           </div>
+          ${
+            draft.selectedModules.length === 0
+              ? `
+            <p class="text-xs sm:text-sm text-slate-500 mt-3 flex items-center gap-1.5 bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2.5">
+              <i data-lucide="info" class="w-4 h-4 text-brand-700 shrink-0"></i>
+              <span>ยังไม่ได้เลือกชุดเกณฑ์เพิ่มเติม — กดเลือกด้านบนหากต้องการประเมิน OPD สปสช. / HA IT / ห้องผ่าตัดเล็ก (ส่วน Nurse Note แสดงให้ประเมินด้านล่างอยู่แล้ว)</span>
+            </p>
+          `
+              : ''
+          }
         </div>
       `
           : ''
@@ -783,6 +792,86 @@ function renderRiskStep() {
   `;
 }
 
+function renderSingleItemScoreBadge(it) {
+  if (it.kind === 'na') {
+    return '<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-slate-100 text-slate-600">NA</span>';
+  }
+  if (it.kind === 'empty') {
+    return '<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-slate-50 text-slate-400 border border-slate-200">ว่าง</span>';
+  }
+  const scoreTxt = `${it.score}/${it.maxScore}`;
+  if (it.kind === 'pass') {
+    return `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200/80">${scoreTxt}</span>`;
+  }
+  if (it.kind === 'partial') {
+    return `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200/80">${scoreTxt}</span>`;
+  }
+  return `<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200/80">${scoreTxt}</span>`;
+}
+
+function renderSingleAuditPerItemBreakdown(audit, compact = false) {
+  const itemModules = computeSingleAuditItemScores(audit);
+  if (itemModules.length === 0) return '';
+
+  return `
+    <div class="space-y-3">
+      ${itemModules
+        .map(
+          (mod) => `
+        <div class="rounded-xl border border-slate-200/80 overflow-hidden bg-white">
+          <div class="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold ${compact ? 'text-xs sm:text-sm' : 'text-sm sm:text-base'} text-slate-900">
+              ${MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode}
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <span class="text-slate-600 font-semibold">${mod.score}/${mod.maxScore} คะแนน</span>
+              <span class="px-2 py-0.5 rounded-md font-bold ${scoreBadgeClass(mod.pct)}">${mod.pct ?? '-'}%</span>
+            </div>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse ${compact ? 'text-xs' : 'text-xs sm:text-sm'}">
+              <thead>
+                <tr class="bg-slate-50/60 border-b border-slate-100 text-[11px] font-semibold text-slate-400">
+                  <th class="px-3 py-2">ข้อคำถาม</th>
+                  <th class="px-3 py-2 w-36">ผลการประเมิน</th>
+                  <th class="px-3 py-2 text-right w-24">คะแนน</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${mod.sections
+                  .map(
+                    (sec) => `
+                  <tr class="bg-brand-50/40">
+                    <td colspan="2" class="px-3 py-2 font-bold text-slate-800">${esc(sec.title)}</td>
+                    <td class="px-3 py-2 text-right font-bold text-brand-800 whitespace-nowrap">
+                      ${sec.score}/${sec.maxScore} (${sec.pct ?? '-'}%)
+                    </td>
+                  </tr>
+                  ${sec.items
+                    .map(
+                      (it) => `
+                    <tr class="hover:bg-slate-50/60">
+                      <td class="px-3 py-2 text-slate-700 leading-relaxed">${esc(it.label)}</td>
+                      <td class="px-3 py-2 text-slate-600 whitespace-nowrap">${esc(it.answerLabel)}</td>
+                      <td class="px-3 py-2 text-right whitespace-nowrap">${renderSingleItemScoreBadge(it)}</td>
+                    </tr>
+                  `
+                    )
+                    .join('')}
+                `
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `
+        )
+        .join('')}
+    </div>
+  `;
+}
+
 function renderSummaryStep(summary) {
   const defSections = computeSingleAuditDeficienciesBySection(draft);
   const totalFailed = defSections.reduce((acc, s) => acc + s.failed, 0);
@@ -817,6 +906,20 @@ function renderSummaryStep(summary) {
           )
           .join('')}
       </div>
+
+      <!-- Per-Item Score Breakdown for Current Chart -->
+      <details open class="rounded-2xl border border-slate-200/80 bg-slate-50/40 overflow-hidden">
+        <summary class="px-4 sm:px-5 py-3.5 bg-white border-b border-slate-100 cursor-pointer flex items-center justify-between gap-2 select-none">
+          <div class="flex items-center gap-2">
+            <i data-lucide="list-checks" class="w-4 h-4 text-brand-700"></i>
+            <span class="text-sm sm:text-base font-bold text-slate-900">สรุปคะแนนแยกข้อมูลเป็นรายข้อ (ชาร์ตนี้)</span>
+          </div>
+          <span class="text-xs text-slate-400">คลิกเพื่อพับ/ขยาย</span>
+        </summary>
+        <div class="p-3.5 sm:p-4">
+          ${renderSingleAuditPerItemBreakdown(draft, false)}
+        </div>
+      </details>
 
       ${
         defSections.length > 0
@@ -886,9 +989,6 @@ function bindAuditEvents() {
     const rooms = getRoomsForUnit(draft.unit);
     draft.room = rooms.length === 1 ? rooms[0] : '';
     draft.customRoom = '';
-    if (draft.unit === 'หน่วยผ่าตัดเล็ก' && !draft.selectedModules.includes('MINOR_OR')) {
-      draft.selectedModules = ['MINOR_OR'];
-    }
     render();
   });
   document.getElementById('inp-room')?.addEventListener('change', (e) => {
@@ -912,7 +1012,6 @@ function bindAuditEvents() {
     btn.addEventListener('click', () => {
       const code = btn.dataset.toggleModule;
       if (draft.selectedModules.includes(code)) {
-        if (draft.selectedModules.length === 1) return;
         draft.selectedModules = draft.selectedModules.filter((m) => m !== code);
       } else {
         draft.selectedModules.push(code);
@@ -1098,11 +1197,204 @@ function getFilteredAuditsForDash() {
   return audits.filter((a) => {
     if (dashFilter.unit !== 'ALL' && a.unit !== dashFilter.unit) return false;
     if (dashFilter.room !== 'ALL' && a.room !== dashFilter.room) return false;
-    if (dashFilter.module !== 'ALL' && !(a.selectedModules || []).includes(dashFilter.module)) return false;
+    if (dashFilter.module === 'NURSE_NOTE_ONLY') {
+      if ((a.selectedModules || []).length > 0) return false;
+    } else if (dashFilter.module !== 'ALL' && !(a.selectedModules || []).includes(dashFilter.module)) {
+      return false;
+    }
     if (dashFilter.dateFrom && a.auditDate < dashFilter.dateFrom) return false;
     if (dashFilter.dateTo && a.auditDate > dashFilter.dateTo) return false;
     return true;
   });
+}
+
+function renderDashboardPerItemSection(filtered, scopeTitle) {
+  const allPerItemMods = computePerItemStats(filtered);
+  const nonEmptyMods = allPerItemMods.filter((m) => m.auditCount > 0);
+  const effectiveTab =
+    dashItemTab === 'ALL' || nonEmptyMods.some((m) => m.moduleCode === dashItemTab) ? dashItemTab : 'ALL';
+  const visibleMods =
+    effectiveTab === 'ALL' ? nonEmptyMods : nonEmptyMods.filter((m) => m.moduleCode === effectiveTab);
+
+  const tabItems = [
+    { code: 'ALL', label: 'ทั้งหมด', count: filtered.length },
+    ...allPerItemMods
+      .filter((m) => m.auditCount > 0)
+      .map((m) => ({
+        code: m.moduleCode,
+        label: MODULE_META[m.moduleCode]?.shortName || m.moduleCode,
+        count: m.auditCount,
+      })),
+  ];
+
+  return `
+    <!-- Per-Item Score Breakdown (Aggregated Score for Every Question) -->
+    <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 space-y-4">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 class="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+            <i data-lucide="table-2" class="w-5 h-5 text-brand-700"></i>
+            <span>สรุปคะแนนแยกข้อมูลเป็นรายข้อ</span>
+          </h3>
+          <p class="text-xs sm:text-sm text-slate-500 mt-0.5">
+            แสดงคะแนนและร้อยละของแต่ละข้อคำถาม (${esc(scopeTitle)} • ${filtered.length} ชาร์ต) พร้อมส่งออกเป็น Excel / PDF หรือคัดลอกวางตารางได้ทันที
+          </p>
+        </div>
+        ${
+          filtered.length > 0
+            ? `
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              id="btn-copy-per-item-tsv"
+              class="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-slate-700 flex items-center gap-1.5 transition"
+            >
+              <i data-lucide="copy" class="w-3.5 h-3.5 text-brand-700"></i>
+              คัดลอกตาราง
+            </button>
+            <button
+              type="button"
+              id="btn-excel-per-item"
+              class="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs sm:text-sm font-semibold text-emerald-800 flex items-center gap-1.5 transition"
+            >
+              <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5 text-emerald-600"></i>
+              Export Excel รายข้อ
+            </button>
+            <button
+              type="button"
+              id="btn-pdf-per-item"
+              class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs sm:text-sm font-semibold text-white flex items-center gap-1.5 transition"
+            >
+              <i data-lucide="file-down" class="w-3.5 h-3.5"></i>
+              PDF รายข้อ
+            </button>
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      ${
+        filtered.length === 0
+          ? '<p class="text-sm text-slate-400 py-4 text-center">ยังไม่มีข้อมูลในเงื่อนไขที่เลือก</p>'
+          : `
+        <!-- Module Filter Tabs -->
+        <div class="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-3">
+          ${tabItems
+            .map((t) => {
+              const active = effectiveTab === t.code;
+              return `
+                <button
+                  type="button"
+                  data-item-tab="${t.code}"
+                  class="btn-item-tab px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-semibold transition ${
+                    active
+                      ? 'bg-brand-700 text-white shadow-xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+                  }"
+                >
+                  ${esc(t.label)} <span class="opacity-80 font-normal ml-0.5">(${t.count})</span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+
+        <div class="space-y-5">
+          ${visibleMods
+            .map((mod) => {
+              const modName = MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode;
+              const isRubric = mod.isRubric;
+              return `
+                <div class="rounded-2xl border border-slate-200/90 overflow-hidden">
+                  <div class="px-4 sm:px-5 py-3 bg-slate-50 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="text-sm sm:text-base font-bold text-slate-900">${esc(modName)}</span>
+                      <span class="text-xs font-medium px-2.5 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">${mod.auditCount} ชาร์ต</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs sm:text-sm font-semibold text-slate-700">คะแนนรวม ${mod.scoreSum}/${mod.maxScoreSum}</span>
+                      <span class="text-xs font-bold px-2.5 py-0.5 rounded-full ${scoreBadgeClass(mod.pct)}">${mod.pct ?? '-'}%</span>
+                    </div>
+                  </div>
+
+                  <div class="overflow-x-auto">
+                    <table class="w-full text-left border-collapse text-xs sm:text-sm">
+                      <thead>
+                        <tr class="bg-slate-50/70 border-b border-slate-100 text-[11px] font-semibold text-slate-500">
+                          <th class="px-3.5 py-2.5 min-w-[260px]">ข้อคำถาม</th>
+                          ${isRubric ? '<th class="px-2.5 py-2.5 text-center whitespace-nowrap">เต็ม/ข้อ</th>' : ''}
+                          <th class="px-2.5 py-2.5 text-center whitespace-nowrap">ประเมิน</th>
+                          <th class="px-2.5 py-2.5 text-center whitespace-nowrap">${isRubric ? 'ได้เต็ม' : 'ผ่าน (1)'}</th>
+                          ${isRubric ? '<th class="px-2.5 py-2.5 text-center whitespace-nowrap">บางส่วน</th>' : ''}
+                          <th class="px-2.5 py-2.5 text-center whitespace-nowrap">${isRubric ? 'ได้ 0' : 'ไม่ผ่าน (0)'}</th>
+                          <th class="px-2.5 py-2.5 text-center whitespace-nowrap">NA</th>
+                          <th class="px-3 py-2.5 text-right whitespace-nowrap">คะแนนรวม/เต็ม</th>
+                          ${isRubric ? '<th class="px-2.5 py-2.5 text-right whitespace-nowrap">เฉลี่ย/ข้อ</th>' : ''}
+                          <th class="px-3.5 py-2.5 text-right whitespace-nowrap min-w-[115px]">ร้อยละ (%)</th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-slate-100">
+                        ${mod.sections
+                          .map((sec) => {
+                            const colCount = isRubric ? 10 : 7;
+                            return `
+                              <tr class="bg-brand-50/50">
+                                <td colspan="${colCount - 2}" class="px-3.5 py-2 font-bold text-slate-800">${esc(sec.title)}</td>
+                                <td class="px-3 py-2 text-right font-bold text-brand-800 whitespace-nowrap">${sec.scoreSum}/${sec.maxScoreSum}</td>
+                                <td class="px-3.5 py-2 text-right whitespace-nowrap">
+                                  <span class="px-2 py-0.5 rounded-md text-xs font-bold ${scoreBadgeClass(sec.pct)}">${sec.pct ?? '-'}%</span>
+                                </td>
+                              </tr>
+                              ${sec.items
+                                .map((it) => {
+                                  const barPct = it.pct ?? 0;
+                                  const barColor =
+                                    it.pct === null
+                                      ? 'bg-slate-200'
+                                      : it.pct >= PASS_THRESHOLD
+                                        ? 'bg-emerald-500'
+                                        : it.pct >= 60
+                                          ? 'bg-amber-400'
+                                          : 'bg-rose-500';
+                                  return `
+                                    <tr class="hover:bg-slate-50/70 transition">
+                                      <td class="px-3.5 py-2.5 text-slate-700 leading-relaxed">${esc(it.label)}</td>
+                                      ${isRubric ? `<td class="px-2.5 py-2.5 text-center text-slate-500 font-medium">${it.maxScore}</td>` : ''}
+                                      <td class="px-2.5 py-2.5 text-center font-medium text-slate-700">${it.evaluated}</td>
+                                      <td class="px-2.5 py-2.5 text-center font-semibold text-emerald-700">${it.pass}</td>
+                                      ${isRubric ? `<td class="px-2.5 py-2.5 text-center font-semibold text-amber-600">${it.partial}</td>` : ''}
+                                      <td class="px-2.5 py-2.5 text-center font-semibold ${it.fail > 0 ? 'text-rose-600' : 'text-slate-400'}">${it.fail}</td>
+                                      <td class="px-2.5 py-2.5 text-center text-slate-400">${it.na}</td>
+                                      <td class="px-3 py-2.5 text-right font-bold text-slate-800 whitespace-nowrap">${it.scoreSum}/${it.maxScoreSum}</td>
+                                      ${isRubric ? `<td class="px-2.5 py-2.5 text-right font-semibold text-brand-700 whitespace-nowrap">${it.avgScore !== null ? `${it.avgScore}/${it.maxScore}` : '-'}</td>` : ''}
+                                      <td class="px-3.5 py-2.5 text-right whitespace-nowrap">
+                                        <div class="inline-flex items-center justify-end gap-2">
+                                          <div class="hidden sm:block w-12 h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                                            <div class="h-full rounded-full ${barColor}" style="width:${barPct}%"></div>
+                                          </div>
+                                          <span class="px-2 py-0.5 rounded-md text-xs font-bold ${scoreBadgeClass(it.pct)}">${it.pct !== null ? `${it.pct}%` : '-'}</span>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  `;
+                                })
+                                .join('')}
+                            `;
+                          })
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      `
+      }
+    </div>
+  `;
 }
 
 function renderDashboardView() {
@@ -1151,6 +1443,7 @@ function renderDashboardView() {
               <option value="NHSO" ${dashFilter.module === 'NHSO' ? 'selected' : ''}>OPD สปสช.</option>
               <option value="HAIT" ${dashFilter.module === 'HAIT' ? 'selected' : ''}>OPD HA IT</option>
               <option value="MINOR_OR" ${dashFilter.module === 'MINOR_OR' ? 'selected' : ''}>ห้องผ่าตัดเล็ก</option>
+              <option value="NURSE_NOTE_ONLY" ${dashFilter.module === 'NURSE_NOTE_ONLY' ? 'selected' : ''}>เฉพาะ Nurse Note</option>
             </select>
           </div>
           <div>
@@ -1240,6 +1533,9 @@ function renderDashboardView() {
           </div>
         </div>
       </div>
+
+      <!-- Per-Item Score Breakdown Table -->
+      ${renderDashboardPerItemSection(filtered, scopeTitle)}
 
       <!-- Room-by-Room Deficiency Feedback Report (Actionable for sending to each room) -->
       <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-5 space-y-4">
@@ -1625,6 +1921,80 @@ function bindDashboardEvents() {
     exportDashboardPdf();
   });
 
+  document.querySelectorAll('.btn-item-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dashItemTab = btn.dataset.itemTab || 'ALL';
+      const y = window.scrollY;
+      render();
+      window.scrollTo(0, y);
+    });
+  });
+
+  document.getElementById('btn-excel-per-item')?.addEventListener('click', () => {
+    const filtered = getFilteredAuditsForDash();
+    exportPerItemExcel(
+      filtered,
+      'NurseNote_PerItem_Scores',
+      isAdminUnlocked() ? decryptedHnCache : null,
+      dashItemTab
+    );
+    showToast('ส่งออกไฟล์ Excel คะแนนแยกรายข้อเรียบร้อยแล้ว');
+  });
+
+  document.getElementById('btn-copy-per-item-tsv')?.addEventListener('click', async () => {
+    const filtered = getFilteredAuditsForDash();
+    const mods = computePerItemStats(filtered).filter(
+      (m) => m.auditCount > 0 && (dashItemTab === 'ALL' || m.moduleCode === dashItemTab)
+    );
+    const lines = [
+      [
+        'ชุดเกณฑ์',
+        'หมวดหมู่',
+        'ข้อคำถาม',
+        'คะแนนเต็ม/ข้อ',
+        'ชาร์ตที่ประเมิน',
+        'ผ่าน/ได้เต็ม',
+        'ได้บางส่วน',
+        'ไม่ผ่าน/ได้ 0',
+        'NA',
+        'คะแนนรวมที่ได้',
+        'คะแนนเต็มรวม',
+        'คะแนนเฉลี่ย/ชาร์ต',
+        'ร้อยละ (%)',
+      ].join('\t'),
+    ];
+    for (const mod of mods) {
+      const modName = MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode;
+      for (const sec of mod.sections) {
+        for (const it of sec.items) {
+          lines.push(
+            [
+              modName,
+              sec.title,
+              it.label,
+              it.maxScore,
+              it.evaluated,
+              it.pass,
+              mod.isRubric ? it.partial : 0,
+              it.fail,
+              it.na,
+              it.scoreSum,
+              it.maxScoreSum,
+              it.avgScore ?? '',
+              it.pct ?? '',
+            ].join('\t')
+          );
+        }
+      }
+    }
+    await navigator.clipboard.writeText(lines.join('\n'));
+    showToast('คัดลอกตารางคะแนนรายข้อแล้ว พร้อมวางใน Excel / Google Sheets');
+  });
+
+  document.getElementById('btn-pdf-per-item')?.addEventListener('click', () => {
+    exportPerItemPdf(getFilteredAuditsForDash(), dashItemTab);
+  });
+
   const findRoomObj = (key) => {
     const [unit, room] = String(key || '').split('|||');
     const stats = computeDashboardStats(getFilteredAuditsForDash());
@@ -1740,7 +2110,11 @@ function getFilteredAuditsForHistory() {
   return audits.filter((a) => {
     if (historyFilter.unit !== 'ALL' && a.unit !== historyFilter.unit) return false;
     if (historyFilter.room !== 'ALL' && a.room !== historyFilter.room) return false;
-    if (historyFilter.module !== 'ALL' && !(a.selectedModules || []).includes(historyFilter.module)) return false;
+    if (historyFilter.module === 'NURSE_NOTE_ONLY') {
+      if ((a.selectedModules || []).length > 0) return false;
+    } else if (historyFilter.module !== 'ALL' && !(a.selectedModules || []).includes(historyFilter.module)) {
+      return false;
+    }
     if (!q) return true;
     const decHn = decryptedHnCache.get(a.id) || '';
     return (
@@ -1790,6 +2164,7 @@ function renderHistoryView() {
             <option value="NHSO" ${historyFilter.module === 'NHSO' ? 'selected' : ''}>OPD สปสช.</option>
             <option value="HAIT" ${historyFilter.module === 'HAIT' ? 'selected' : ''}>OPD HA IT</option>
             <option value="MINOR_OR" ${historyFilter.module === 'MINOR_OR' ? 'selected' : ''}>ห้องผ่าตัดเล็ก</option>
+            <option value="NURSE_NOTE_ONLY" ${historyFilter.module === 'NURSE_NOTE_ONLY' ? 'selected' : ''}>เฉพาะ Nurse Note</option>
           </select>
         </div>
 
@@ -1877,9 +2252,13 @@ function renderHistoryView() {
                             </td>
                             <td class="px-4 py-3">
                               <div class="flex flex-wrap gap-1">
-                                ${(a.selectedModules || [])
-                                  .map((m) => `<span class="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">${MODULE_META[m].shortName}</span>`)
-                                  .join('')}
+                                ${
+                                  (a.selectedModules || []).length > 0
+                                    ? (a.selectedModules || [])
+                                        .map((m) => `<span class="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">${MODULE_META[m]?.shortName || m}</span>`)
+                                        .join('')
+                                    : '<span class="text-[11px] font-medium px-2 py-0.5 rounded-md bg-brand-50 text-brand-700">Nurse Note</span>'
+                                }
                               </div>
                             </td>
                             <td class="px-4 py-3 text-center">
@@ -2092,13 +2471,113 @@ function triggerPdfPrint(htmlContent) {
   }, 150);
 }
 
+function exportPerItemPdf(filtered, moduleFilter = 'ALL') {
+  const scopeLabel = [
+    dashFilter.unit !== 'ALL' ? dashFilter.unit : 'ทุกหน่วย',
+    dashFilter.room !== 'ALL' ? dashFilter.room : 'ทุกห้องตรวจ',
+    dashFilter.module === 'NURSE_NOTE_ONLY'
+      ? 'เฉพาะ Nurse Note'
+      : dashFilter.module !== 'ALL'
+        ? MODULE_META[dashFilter.module].shortName
+        : 'ทุกเกณฑ์',
+  ].join(' • ');
+
+  const mods = computePerItemStats(filtered).filter(
+    (m) => m.auditCount > 0 && (moduleFilter === 'ALL' || m.moduleCode === moduleFilter)
+  );
+
+  const html = `
+    <div style="font-family: 'IBM Plex Sans Thai', sans-serif; color: #0f172a;">
+      <div style="display:flex; justify-content:space-between; align-items:flex-end; border-bottom:2px solid #0f766e; padding-bottom:10px; margin-bottom:14px;">
+        <div>
+          <h1 style="font-size:17px; font-weight:700; margin:0;">รายงานสรุปคะแนนแยกข้อมูลเป็นรายข้อ (OPD &amp; Nurse Note Audit)</h1>
+          <p style="font-size:11px; color:#475569; margin:4px 0 0;">โรงพยาบาลมหาราชนครเชียงใหม่ • ขอบเขต: ${esc(scopeLabel)} • จำนวน ${filtered.length} ชาร์ต</p>
+        </div>
+        <div style="text-align:right; font-size:11px; color:#64748b;">วันที่ออกรายงาน: ${formatThaiDate(getTodayIso())}</div>
+      </div>
+
+      ${
+        mods.length === 0
+          ? '<p style="font-size:12px; color:#64748b;">ไม่มีข้อมูลคะแนนรายข้อในเงื่อนไขที่เลือก</p>'
+          : mods
+              .map((mod) => {
+                const modName = MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode;
+                const isRubric = mod.isRubric;
+                return `
+                  <div style="margin-bottom:16px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; background:#f0fdfa; border:1px solid #99f6e4; border-radius:8px; padding:7px 10px; margin-bottom:6px;">
+                      <strong style="font-size:13px; color:#0f766e;">${esc(modName)} (${mod.auditCount} ชาร์ต)</strong>
+                      <strong style="font-size:12px; color:#0f172a;">คะแนนรวม ${mod.scoreSum}/${mod.maxScoreSum} (${mod.pct ?? '-'}%)</strong>
+                    </div>
+                    <table style="width:100%; border-collapse:collapse; font-size:10.5px;">
+                      <thead>
+                        <tr style="background:#f8fafc; border-bottom:1.5px solid #cbd5e1;">
+                          <th style="text-align:left; padding:5px;">ข้อคำถาม</th>
+                          ${isRubric ? '<th style="text-align:center; padding:5px;">เต็ม</th>' : ''}
+                          <th style="text-align:center; padding:5px;">ประเมิน</th>
+                          <th style="text-align:center; padding:5px;">${isRubric ? 'ได้เต็ม' : 'ผ่าน'}</th>
+                          ${isRubric ? '<th style="text-align:center; padding:5px;">บางส่วน</th>' : ''}
+                          <th style="text-align:center; padding:5px;">${isRubric ? 'ได้ 0' : 'ไม่ผ่าน'}</th>
+                          <th style="text-align:center; padding:5px;">NA</th>
+                          <th style="text-align:right; padding:5px;">คะแนน/เต็ม</th>
+                          ${isRubric ? '<th style="text-align:right; padding:5px;">เฉลี่ย</th>' : ''}
+                          <th style="text-align:right; padding:5px;">ร้อยละ</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${mod.sections
+                          .map((sec) => {
+                            const colCount = isRubric ? 10 : 7;
+                            return `
+                              <tr style="background:#f1f5f9;">
+                                <td colspan="${colCount - 2}" style="padding:5px; font-weight:700;">${esc(sec.title)}</td>
+                                <td style="padding:5px; text-align:right; font-weight:700;">${sec.scoreSum}/${sec.maxScoreSum}</td>
+                                <td style="padding:5px; text-align:right; font-weight:700; color:#0f766e;">${sec.pct ?? '-'}%</td>
+                              </tr>
+                              ${sec.items
+                                .map(
+                                  (it) => `
+                                <tr style="border-bottom:1px solid #e2e8f0;">
+                                  <td style="padding:4px 5px;">${esc(it.label)}</td>
+                                  ${isRubric ? `<td style="padding:4px 5px; text-align:center;">${it.maxScore}</td>` : ''}
+                                  <td style="padding:4px 5px; text-align:center;">${it.evaluated}</td>
+                                  <td style="padding:4px 5px; text-align:center; color:#059669; font-weight:600;">${it.pass}</td>
+                                  ${isRubric ? `<td style="padding:4px 5px; text-align:center; color:#d97706;">${it.partial}</td>` : ''}
+                                  <td style="padding:4px 5px; text-align:center; color:${it.fail > 0 ? '#e11d48' : '#94a3b8'}; font-weight:600;">${it.fail}</td>
+                                  <td style="padding:4px 5px; text-align:center; color:#94a3b8;">${it.na}</td>
+                                  <td style="padding:4px 5px; text-align:right; font-weight:700;">${it.scoreSum}/${it.maxScoreSum}</td>
+                                  ${isRubric ? `<td style="padding:4px 5px; text-align:right;">${it.avgScore !== null ? `${it.avgScore}/${it.maxScore}` : '-'}</td>` : ''}
+                                  <td style="padding:4px 5px; text-align:right; font-weight:700; color:${it.pct === null ? '#64748b' : it.pct >= PASS_THRESHOLD ? '#059669' : '#e11d48'};">${it.pct !== null ? `${it.pct}%` : '-'}</td>
+                                </tr>
+                              `
+                                )
+                                .join('')}
+                            `;
+                          })
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                `;
+              })
+              .join('')
+      }
+    </div>
+  `;
+  triggerPdfPrint(html);
+}
+
 function exportDashboardPdf() {
   const filtered = getFilteredAuditsForDash();
   const stats = computeDashboardStats(filtered);
   const scopeLabel = [
     dashFilter.unit !== 'ALL' ? dashFilter.unit : 'ทุกหน่วย',
     dashFilter.room !== 'ALL' ? dashFilter.room : 'ทุกห้องตรวจ',
-    dashFilter.module !== 'ALL' ? MODULE_META[dashFilter.module].shortName : 'ทุกเกณฑ์',
+    dashFilter.module === 'NURSE_NOTE_ONLY'
+      ? 'เฉพาะ Nurse Note'
+      : dashFilter.module !== 'ALL'
+        ? MODULE_META[dashFilter.module].shortName
+        : 'ทุกเกณฑ์',
   ].join(' • ');
 
   const modImg = chartInstances.modules ? chartInstances.modules.toBase64Image() : '';
@@ -2231,7 +2710,7 @@ function exportHistoryPdf(list) {
                   <td style="padding:6px; white-space:nowrap;">${formatThaiDate(a.auditDate)}</td>
                   <td style="padding:6px; font-weight:700;">${esc(a.nnId || a.id)}${decHn ? `<br/><span style="font-weight:400; color:#047857;">HN: ${esc(decHn)}</span>` : ''}</td>
                   <td style="padding:6px;">${esc(a.unit || '-')} / ${esc(a.room || '-')}</td>
-                  <td style="padding:6px;">${(a.selectedModules || []).map((m) => MODULE_META[m].shortName).join(', ')}</td>
+                  <td style="padding:6px;">${(a.selectedModules || []).length > 0 ? (a.selectedModules || []).map((m) => MODULE_META[m]?.shortName || m).join(', ') : 'Nurse Note'}</td>
                   <td style="padding:6px; text-align:right;">${s.modules.NURSE_NOTE.pct ?? '-'}%</td>
                   <td style="padding:6px; text-align:right; font-weight:700;">${s.overallPct ?? '-'}%</td>
                   <td style="padding:6px;">${esc(a.feedback || '-')}</td>
@@ -2248,6 +2727,7 @@ function exportHistoryPdf(list) {
 
 function exportSingleAuditPdf(rec) {
   const s = computeAuditSummary(rec);
+  const itemModules = computeSingleAuditItemScores(rec);
   const itemsMap = getAllItemsMap();
   const decHn = isAdminUnlocked() ? decryptedHnCache.get(rec.id) : '';
   const issues = [];
@@ -2297,10 +2777,66 @@ function exportSingleAuditPdf(rec) {
               </ul>`
         }
       </div>
-      <div style="border:1px solid #e2e8f0; border-radius:10px; padding:12px;">
+      <div style="border:1px solid #e2e8f0; border-radius:10px; padding:12px; margin-bottom:16px;">
         <div style="font-size:12px; font-weight:700; margin-bottom:4px;">ข้อเสนอแนะ</div>
         <div style="font-size:12px; color:#334155;">${esc(rec.feedback || '-')}</div>
       </div>
+
+      <h3 style="font-size:13px; font-weight:700; margin:0 0 8px;">ตารางคะแนนแยกเป็นรายข้อ</h3>
+      ${itemModules
+        .map(
+          (mod) => `
+        <div style="margin-bottom:12px;">
+          <div style="display:flex; justify-content:space-between; background:#f0fdfa; border:1px solid #99f6e4; border-radius:6px; padding:5px 8px; margin-bottom:4px; font-size:11.5px;">
+            <strong style="color:#0f766e;">${MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode}</strong>
+            <strong>${mod.score}/${mod.maxScore} คะแนน (${mod.pct ?? '-'}%)</strong>
+          </div>
+          <table style="width:100%; border-collapse:collapse; font-size:10.5px;">
+            <thead>
+              <tr style="background:#f8fafc; border-bottom:1px solid #cbd5e1;">
+                <th style="text-align:left; padding:4px;">ข้อคำถาม</th>
+                <th style="text-align:left; padding:4px; width:130px;">ผลประเมิน</th>
+                <th style="text-align:right; padding:4px; width:65px;">คะแนน</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${mod.sections
+                .map(
+                  (sec) => `
+                <tr style="background:#f1f5f9;">
+                  <td colspan="2" style="padding:4px; font-weight:700;">${esc(sec.title)}</td>
+                  <td style="padding:4px; text-align:right; font-weight:700; color:#0f766e;">${sec.score}/${sec.maxScore}</td>
+                </tr>
+                ${sec.items
+                  .map((it) => {
+                    const scoreStr =
+                      it.kind === 'na' ? 'NA' : it.kind === 'empty' ? '-' : `${it.score}/${it.maxScore}`;
+                    const color =
+                      it.kind === 'pass'
+                        ? '#059669'
+                        : it.kind === 'partial'
+                          ? '#d97706'
+                          : it.kind === 'fail'
+                            ? '#e11d48'
+                            : '#64748b';
+                    return `
+                      <tr style="border-bottom:1px solid #e2e8f0;">
+                        <td style="padding:3.5px 4px;">${esc(it.label)}</td>
+                        <td style="padding:3.5px 4px; color:#475569;">${esc(it.answerLabel)}</td>
+                        <td style="padding:3.5px 4px; text-align:right; font-weight:700; color:${color};">${scoreStr}</td>
+                      </tr>
+                    `;
+                  })
+                  .join('')}
+              `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `
+        )
+        .join('')}
     </div>
   `;
   triggerPdfPrint(html);
@@ -2324,8 +2860,8 @@ function openDetailModal(rec) {
   const modal = document.getElementById('modal-root');
   modal.classList.remove('hidden');
   modal.innerHTML = `
-    <div class="bg-white rounded-2xl max-w-xl w-full shadow-2xl overflow-hidden my-8 border border-slate-200">
-      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+    <div class="bg-white rounded-2xl max-w-3xl w-full shadow-2xl overflow-hidden my-8 border border-slate-200 max-h-[90vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
         <div>
           <h3 class="font-bold text-sm sm:text-base text-slate-900 font-mono">${esc(rec.nnId || rec.id)}${decHn ? ` <span class="font-sans text-xs font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md ml-1">HN: ${esc(decHn)}</span>` : ''}</h3>
           <p class="text-xs text-slate-400">${formatThaiDate(rec.auditDate)} • ${esc(rec.unit || '-')} / ${esc(rec.room || '-')}</p>
@@ -2334,14 +2870,14 @@ function openDetailModal(rec) {
           <i data-lucide="x" class="w-4 h-4"></i>
         </button>
       </div>
-      <div class="p-5 space-y-4">
+      <div class="p-5 space-y-4 overflow-y-auto flex-1">
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           ${Object.entries(s.modules)
             .map(
               ([code, m]) => `
             <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 text-center">
               <div class="text-[11px] text-slate-500">${MODULE_META[code].shortName}</div>
-              <div class="text-lg font-bold mt-0.5 ${m.pct >= PASS_THRESHOLD ? 'text-emerald-600' : 'text-rose-600'}">${m.pct ?? '-'}%</div>
+              <div class="text-lg font-bold mt-0.5 ${m.pct === null ? 'text-slate-400' : m.pct >= PASS_THRESHOLD ? 'text-emerald-600' : 'text-rose-600'}">${m.pct ?? '-'}%</div>
             </div>
           `
             )
@@ -2353,24 +2889,34 @@ function openDetailModal(rec) {
           ${
             issues.length === 0
               ? '<p class="text-xs text-emerald-700 bg-emerald-50 p-3 rounded-xl">ไม่พบข้อบกพร่อง</p>'
-              : `<ul class="text-xs space-y-1 list-disc pl-5 text-rose-900 bg-rose-50/70 p-3 rounded-xl max-h-48 overflow-y-auto">
+              : `<ul class="text-xs space-y-1 list-disc pl-5 text-rose-900 bg-rose-50/70 p-3 rounded-xl max-h-40 overflow-y-auto">
                   ${issues.map((i) => `<li><strong>[${i.mod}]</strong> ${esc(i.label)} — ${esc(i.val)}</li>`).join('')}
                 </ul>`
           }
         </div>
 
         <div>
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <h4 class="text-xs font-bold text-slate-700">คะแนนแยกเป็นรายข้อ</h4>
+            <button id="btn-modal-copy-items" type="button" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-600 flex items-center gap-1">
+              <i data-lucide="copy" class="w-3 h-3 text-brand-700"></i>
+              คัดลอกคะแนนรายข้อ
+            </button>
+          </div>
+          ${renderSingleAuditPerItemBreakdown(rec, true)}
+        </div>
+
+        <div>
           <h4 class="text-xs font-bold text-slate-600 mb-1">ข้อเสนอแนะ</h4>
           <p class="text-xs sm:text-sm text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-100">${esc(rec.feedback || '-')}</p>
         </div>
-
-        <div class="flex justify-end gap-2 pt-2">
-          <button id="btn-modal-pdf" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 flex items-center gap-1.5">
-            <i data-lucide="file-down" class="w-3.5 h-3.5"></i>
-            Export PDF
-          </button>
-          <button id="btn-close-modal-2" class="px-4 py-2 rounded-xl border border-slate-200 text-slate-600 text-xs font-medium hover:bg-slate-50">ปิด</button>
-        </div>
+      </div>
+      <div class="px-5 py-3.5 border-t border-slate-100 bg-slate-50/60 flex justify-end gap-2 shrink-0">
+        <button id="btn-modal-pdf" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 flex items-center gap-1.5">
+          <i data-lucide="file-down" class="w-3.5 h-3.5"></i>
+          Export PDF (รวมคะแนนรายข้อ)
+        </button>
+        <button id="btn-close-modal-2" class="px-4 py-2 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-medium hover:bg-slate-50">ปิด</button>
       </div>
     </div>
   `;
@@ -2380,6 +2926,29 @@ function openDetailModal(rec) {
   document.getElementById('btn-close-modal')?.addEventListener('click', close);
   document.getElementById('btn-close-modal-2')?.addEventListener('click', close);
   document.getElementById('btn-modal-pdf')?.addEventListener('click', () => exportSingleAuditPdf(rec));
+  document.getElementById('btn-modal-copy-items')?.addEventListener('click', async () => {
+    const mods = computeSingleAuditItemScores(rec);
+    const lines = [['ชุดเกณฑ์', 'หมวดหมู่', 'ข้อคำถาม', 'ผลประเมิน', 'คะแนนที่ได้', 'คะแนนเต็ม'].join('\t')];
+    for (const mod of mods) {
+      const modName = MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode;
+      for (const sec of mod.sections) {
+        for (const it of sec.items) {
+          lines.push(
+            [
+              modName,
+              sec.title,
+              it.label,
+              it.answerLabel,
+              it.kind === 'na' ? 'NA' : it.kind === 'empty' ? '' : it.score,
+              it.maxScore,
+            ].join('\t')
+          );
+        }
+      }
+    }
+    await navigator.clipboard.writeText(lines.join('\n'));
+    showToast('คัดลอกคะแนนรายข้อของชาร์ตนี้แล้ว');
+  });
   modal.addEventListener('click', (e) => {
     if (e.target === modal) close();
   });

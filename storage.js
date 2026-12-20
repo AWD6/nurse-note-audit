@@ -1,4 +1,11 @@
-import { computeAuditSummary, formatThaiDate } from './scoring.js';
+import {
+  computeAuditSummary,
+  computePerItemStats,
+  evaluateSingleItemAnswer,
+  getStructuredCriteria,
+  formatThaiDate,
+} from './scoring.js';
+import { MODULE_META } from './criteria.js';
 
 // Connected Google Sheet & Apps Script Web App URL
 export const GOOGLE_SHEET_CONFIG = {
@@ -181,7 +188,7 @@ function mapSummaryRow(a, decryptedHnMap = null) {
     หน่วย: a.unit || '',
     ห้องตรวจ: a.room || '',
     ผู้ประเมิน: a.auditor || '',
-    เกณฑ์ที่ประเมิน: (a.selectedModules || []).join(', '),
+    เกณฑ์ที่ประเมิน: (a.selectedModules || []).length > 0 ? a.selectedModules.join(', ') : 'NURSE_NOTE',
     'คะแนนรวม (%)': s.overallPct ?? '',
     สถานะ: s.passed ? 'ผ่าน (>=80%)' : 'ต้องปรับปรุง',
     'OPD สปสช. (%)': s.modules.NHSO?.pct ?? '',
@@ -191,6 +198,138 @@ function mapSummaryRow(a, decryptedHnMap = null) {
     'Nurse Note (%)': s.modules.NURSE_NOTE?.pct ?? '',
     ข้อเสนอแนะ: a.feedback || '',
   };
+}
+
+function buildPerItemSummaryRows(audits, moduleFilter = 'ALL') {
+  const perItemMods = computePerItemStats(audits);
+  const rows = [];
+  for (const mod of perItemMods) {
+    if (moduleFilter !== 'ALL' && mod.moduleCode !== moduleFilter) continue;
+    if (mod.auditCount === 0) continue;
+    const modName = MODULE_META[mod.moduleCode]?.shortName || mod.moduleCode;
+    for (const sec of mod.sections) {
+      for (const it of sec.items) {
+        rows.push({
+          ชุดเกณฑ์: modName,
+          หมวดหมู่: sec.title,
+          ข้อคำถาม: it.label,
+          'คะแนนเต็ม/ข้อ': it.maxScore,
+          'ชาร์ตที่ประเมิน': it.evaluated,
+          'ผ่าน/ได้เต็ม': it.pass,
+          ได้บางส่วน: mod.isRubric ? it.partial : 0,
+          'ไม่ผ่าน/ได้ 0': it.fail,
+          NA: it.na,
+          คะแนนรวมที่ได้: it.scoreSum,
+          คะแนนเต็มรวม: it.maxScoreSum,
+          'คะแนนเฉลี่ย/ชาร์ต': it.avgScore ?? '',
+          'ร้อยละ (%)': it.pct ?? '',
+        });
+      }
+    }
+  }
+  return rows;
+}
+
+function buildPerItemMatrixRows(audits, decryptedHnMap = null, moduleFilter = 'ALL') {
+  const structured = getStructuredCriteria();
+  const activeModCodes = new Set(['NURSE_NOTE']);
+  for (const a of audits) {
+    for (const m of a.selectedModules || []) activeModCodes.add(m);
+  }
+
+  const columns = [];
+  for (const mod of structured) {
+    if (moduleFilter !== 'ALL' && mod.moduleCode !== moduleFilter) continue;
+    if (moduleFilter === 'ALL' && !activeModCodes.has(mod.moduleCode)) continue;
+    const shortTag =
+      mod.moduleCode === 'NHSO'
+        ? 'สปสช.'
+        : mod.moduleCode === 'HAIT'
+          ? 'HA IT'
+          : mod.moduleCode === 'MINOR_OR'
+            ? 'ORเล็ก'
+            : 'NN';
+    for (const sec of mod.sections) {
+      for (const item of sec.items) {
+        columns.push({
+          moduleCode: mod.moduleCode,
+          isRubric: mod.isRubric,
+          item,
+          header: `[${shortTag}] ${item.label}`,
+        });
+      }
+    }
+  }
+
+  return audits.map((a) => {
+    const s = computeAuditSummary(a);
+    const selected = Array.isArray(a.selectedModules) ? a.selectedModules : [];
+    const row = {
+      'วันที่ประเมิน (พ.ศ.)': formatThaiDate(a.auditDate),
+      'Nurse Note ID': a.nnId || a.id,
+    };
+    if (decryptedHnMap) {
+      row['HN (Admin)'] = decryptedHnMap.get(a.id) || (a.hnEncrypted ? '(ถอดรหัสไม่ได้)' : '-');
+    }
+    row['หน่วย'] = a.unit || '';
+    row['ห้องตรวจ'] = a.room || '';
+    row['ผู้ประเมิน'] = a.auditor || '';
+    row['เกณฑ์ที่ประเมิน'] = selected.length > 0 ? selected.join(', ') : 'NURSE_NOTE';
+    row['คะแนนรวม (%)'] = s.overallPct ?? '';
+
+    const answers = a.answers || {};
+    for (const col of columns) {
+      if (col.moduleCode !== 'NURSE_NOTE' && !selected.includes(col.moduleCode)) {
+        row[col.header] = '';
+        continue;
+      }
+      const res = evaluateSingleItemAnswer(col.item, answers[col.item.id], col.isRubric);
+      if (res.kind === 'na') row[col.header] = 'NA';
+      else if (res.kind === 'empty') row[col.header] = '';
+      else row[col.header] = res.score;
+    }
+    return row;
+  });
+}
+
+export function exportPerItemExcel(
+  audits,
+  filenamePrefix = 'NurseNote_PerItem_Scores',
+  decryptedHnMap = null,
+  moduleFilter = 'ALL'
+) {
+  if (!window.XLSX) return;
+  const XLSX = window.XLSX;
+  const wb = XLSX.utils.book_new();
+
+  const itemSummaryRows = buildPerItemSummaryRows(audits, moduleFilter);
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      itemSummaryRows.length ? itemSummaryRows : [{ หมายเหตุ: 'ไม่มีข้อมูลคะแนนรายข้อในเงื่อนไขที่เลือก' }]
+    ),
+    'สรุปคะแนนรายข้อ'
+  );
+
+  const matrixRows = buildPerItemMatrixRows(audits, decryptedHnMap, moduleFilter);
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      matrixRows.length ? matrixRows : [{ หมายเหตุ: 'ไม่มีข้อมูลรายชาร์ตในเงื่อนไขที่เลือก' }]
+    ),
+    'คะแนนรายข้อ_รายชาร์ต'
+  );
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(audits.map((a) => mapSummaryRow(a, decryptedHnMap))),
+    'สรุปภาพรวม'
+  );
+
+  XLSX.writeFile(
+    wb,
+    `${filenamePrefix}_${formatThaiDate(new Date().toISOString().slice(0, 10)).replace(/\//g, '-')}.xlsx`
+  );
 }
 
 export function exportAuditsToExcel(audits, filenamePrefix = 'NurseNote_Audit', decryptedHnMap = null) {
@@ -204,6 +343,16 @@ export function exportAuditsToExcel(audits, filenamePrefix = 'NurseNote_Audit', 
     'สรุปภาพรวม'
   );
 
+  const itemSummaryRows = buildPerItemSummaryRows(audits, 'ALL');
+  if (itemSummaryRows.length > 0) {
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(itemSummaryRows), 'สรุปคะแนนรายข้อ');
+  }
+
+  const matrixRows = buildPerItemMatrixRows(audits, decryptedHnMap, 'ALL');
+  if (matrixRows.length > 0) {
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(matrixRows), 'คะแนนรายข้อ_รายชาร์ต');
+  }
+
   const groups = new Map();
   for (const a of audits) {
     const key = `${a.unit || 'อื่นๆ'}_${a.room || 'ไม่ระบุ'}`;
@@ -211,7 +360,7 @@ export function exportAuditsToExcel(audits, filenamePrefix = 'NurseNote_Audit', 
     groups.get(key).push(a);
   }
 
-  const used = new Set(['สรุปภาพรวม']);
+  const used = new Set(['สรุปภาพรวม', 'สรุปคะแนนรายข้อ', 'คะแนนรายข้อ_รายชาร์ต']);
   for (const [key, list] of groups.entries()) {
     let name = sanitizeSheetName(key);
     let n = 2;

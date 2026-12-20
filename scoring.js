@@ -112,7 +112,7 @@ export function scoreNurseNote(answers) {
 }
 
 export function computeAuditSummary(audit) {
-  const selected = audit.selectedModules || ['NHSO'];
+  const selected = Array.isArray(audit.selectedModules) ? audit.selectedModules : [];
   const answers = audit.answers || {};
 
   const modules = {};
@@ -408,4 +408,287 @@ export function computeSingleAuditDeficienciesBySection(audit) {
       deficiencyPct: s.evaluated > 0 ? Math.round((s.failed / s.evaluated) * 1000) / 10 : 0,
     }))
     .sort((a, b) => b.deficiencyPct - a.deficiencyPct);
+}
+
+// Ordered list of module -> sections -> items for per-item reporting
+export function getStructuredCriteria() {
+  return [
+    {
+      moduleCode: 'NHSO',
+      isRubric: false,
+      sections: NHSO_SECTIONS.map((s) => ({
+        id: s.id,
+        title: s.title,
+        items: s.items.map((it) => ({ ...it, maxScore: 1 })),
+      })),
+    },
+    {
+      moduleCode: 'HAIT',
+      isRubric: true,
+      sections: [
+        {
+          id: 'hait',
+          title: 'เกณฑ์คะแนน HA IT (6 ข้อหลัก เต็ม 16 คะแนน)',
+          items: HAIT_ITEMS.map((it) => ({ ...it })),
+        },
+      ],
+    },
+    {
+      moduleCode: 'MINOR_OR',
+      isRubric: false,
+      sections: MINOR_OR_SECTIONS.map((s) => ({
+        id: s.id,
+        title: s.title,
+        items: s.items.map((it) => ({ ...it, maxScore: 1 })),
+      })),
+    },
+    {
+      moduleCode: 'NURSE_NOTE',
+      isRubric: false,
+      sections: [
+        ...NURSE_NOTE_SECTIONS.map((s) => ({
+          id: s.id,
+          title: s.title,
+          items: s.items.map((it) => ({ ...it, maxScore: 1 })),
+        })),
+        ...RISK_GROUPS.map((g) => ({
+          id: g.id,
+          title: `กลุ่มความเสี่ยง: ${g.title}`,
+          items: [g.screenItem, ...g.followUpItems].map((it) => ({ ...it, maxScore: 1 })),
+        })),
+      ],
+    },
+  ];
+}
+
+// Resolve a single item's score details from an audit's answers
+export function evaluateSingleItemAnswer(item, rawVal, isRubric = false) {
+  const maxScore = item.maxScore ?? 1;
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    return {
+      rawVal: '',
+      answerLabel: 'ยังไม่ประเมิน',
+      kind: 'empty',
+      score: null,
+      maxScore,
+      pct: null,
+    };
+  }
+  const opt = item.options.find((o) => o.value === String(rawVal));
+  if (!opt) {
+    return {
+      rawVal: String(rawVal),
+      answerLabel: String(rawVal),
+      kind: 'empty',
+      score: null,
+      maxScore,
+      pct: null,
+    };
+  }
+  if (opt.kind === 'na') {
+    return {
+      rawVal: opt.value,
+      answerLabel: opt.label,
+      kind: 'na',
+      score: null,
+      maxScore,
+      pct: null,
+    };
+  }
+  if (isRubric) {
+    const sc = typeof opt.score === 'number' ? opt.score : 0;
+    return {
+      rawVal: opt.value,
+      answerLabel: opt.label,
+      kind: opt.kind,
+      score: sc,
+      maxScore,
+      pct: maxScore > 0 ? Math.round((sc / maxScore) * 1000) / 10 : null,
+    };
+  }
+  const sc = opt.kind === 'pass' ? 1 : 0;
+  return {
+    rawVal: opt.value,
+    answerLabel: opt.label,
+    kind: opt.kind,
+    score: sc,
+    maxScore: 1,
+    pct: sc * 100,
+  };
+}
+
+// Per-item score breakdown for a SINGLE audit record (only active modules + Nurse Note)
+export function computeSingleAuditItemScores(audit) {
+  const selected = Array.isArray(audit.selectedModules) ? audit.selectedModules : [];
+  const answers = audit.answers || {};
+  const structured = getStructuredCriteria();
+  const modules = [];
+
+  for (const mod of structured) {
+    if (mod.moduleCode !== 'NURSE_NOTE' && !selected.includes(mod.moduleCode)) continue;
+    let modScore = 0;
+    let modMax = 0;
+    let modEvaluated = 0;
+    let modNa = 0;
+    let modEmpty = 0;
+
+    const sections = mod.sections.map((sec) => {
+      let secScore = 0;
+      let secMax = 0;
+      let secEvaluated = 0;
+      let secNa = 0;
+
+      const items = sec.items.map((item) => {
+        const res = evaluateSingleItemAnswer(item, answers[item.id], mod.isRubric);
+        if (res.kind === 'na') {
+          secNa += 1;
+          modNa += 1;
+        } else if (res.kind === 'empty') {
+          modEmpty += 1;
+        } else {
+          secEvaluated += 1;
+          modEvaluated += 1;
+          secScore += res.score;
+          secMax += res.maxScore;
+          modScore += res.score;
+          modMax += res.maxScore;
+        }
+        return {
+          id: item.id,
+          label: item.label,
+          ...res,
+        };
+      });
+
+      return {
+        id: sec.id,
+        title: sec.title,
+        score: secScore,
+        maxScore: secMax,
+        evaluated: secEvaluated,
+        na: secNa,
+        pct: secMax > 0 ? Math.round((secScore / secMax) * 1000) / 10 : null,
+        items,
+      };
+    });
+
+    modules.push({
+      moduleCode: mod.moduleCode,
+      isRubric: mod.isRubric,
+      score: modScore,
+      maxScore: modMax,
+      evaluated: modEvaluated,
+      na: modNa,
+      unanswered: modEmpty,
+      pct: modMax > 0 ? Math.round((modScore / modMax) * 1000) / 10 : null,
+      sections,
+    });
+  }
+
+  return modules;
+}
+
+// Aggregated per-item score breakdown across multiple audits (for Dashboard, Excel, PDF)
+export function computePerItemStats(audits) {
+  const structured = getStructuredCriteria();
+  const modules = [];
+
+  for (const mod of structured) {
+    const eligibleAudits =
+      mod.moduleCode === 'NURSE_NOTE'
+        ? audits
+        : audits.filter((a) => Array.isArray(a.selectedModules) && a.selectedModules.includes(mod.moduleCode));
+
+    let modScoreSum = 0;
+    let modMaxScoreSum = 0;
+    let modEvaluatedTotal = 0;
+
+    const sections = mod.sections.map((sec) => {
+      let secScoreSum = 0;
+      let secMaxScoreSum = 0;
+      let secEvaluatedTotal = 0;
+
+      const items = sec.items.map((item) => {
+        const maxScore = item.maxScore ?? 1;
+        let evaluated = 0;
+        let pass = 0;
+        let partial = 0;
+        let fail = 0;
+        let na = 0;
+        let unanswered = 0;
+        let scoreSum = 0;
+        let maxScoreSum = 0;
+
+        for (const audit of eligibleAudits) {
+          const ans = (audit.answers || {})[item.id];
+          const res = evaluateSingleItemAnswer(item, ans, mod.isRubric);
+          if (res.kind === 'na') {
+            na += 1;
+          } else if (res.kind === 'empty') {
+            unanswered += 1;
+          } else {
+            evaluated += 1;
+            scoreSum += res.score;
+            maxScoreSum += res.maxScore;
+            if (res.kind === 'pass') pass += 1;
+            else if (res.kind === 'partial') partial += 1;
+            else if (res.kind === 'fail') fail += 1;
+          }
+        }
+
+        secScoreSum += scoreSum;
+        secMaxScoreSum += maxScoreSum;
+        secEvaluatedTotal += evaluated;
+
+        return {
+          id: item.id,
+          label: item.label,
+          moduleCode: mod.moduleCode,
+          sectionId: sec.id,
+          sectionTitle: sec.title,
+          isRubric: mod.isRubric,
+          maxScore,
+          eligibleCount: eligibleAudits.length,
+          evaluated,
+          pass,
+          partial,
+          fail,
+          na,
+          unanswered,
+          scoreSum,
+          maxScoreSum,
+          avgScore: evaluated > 0 ? Math.round((scoreSum / evaluated) * 100) / 100 : null,
+          pct: maxScoreSum > 0 ? Math.round((scoreSum / maxScoreSum) * 1000) / 10 : null,
+          deficiencyPct: evaluated > 0 ? Math.round(((fail + partial) / evaluated) * 1000) / 10 : null,
+        };
+      });
+
+      modScoreSum += secScoreSum;
+      modMaxScoreSum += secMaxScoreSum;
+      modEvaluatedTotal += secEvaluatedTotal;
+
+      return {
+        id: sec.id,
+        title: sec.title,
+        scoreSum: secScoreSum,
+        maxScoreSum: secMaxScoreSum,
+        evaluatedTotal: secEvaluatedTotal,
+        pct: secMaxScoreSum > 0 ? Math.round((secScoreSum / secMaxScoreSum) * 1000) / 10 : null,
+        items,
+      };
+    });
+
+    modules.push({
+      moduleCode: mod.moduleCode,
+      isRubric: mod.isRubric,
+      auditCount: eligibleAudits.length,
+      scoreSum: modScoreSum,
+      maxScoreSum: modMaxScoreSum,
+      evaluatedTotal: modEvaluatedTotal,
+      pct: modMaxScoreSum > 0 ? Math.round((modScoreSum / modMaxScoreSum) * 1000) / 10 : null,
+      sections,
+    });
+  }
+
+  return modules;
 }
